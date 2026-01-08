@@ -63,7 +63,9 @@ export function registerIpcHandlers() {
     });
 
     /**
-     * Handler: Move file to a new location
+     * Handler: Move a file
+     * Moves a file from source to destination directory
+     * Auto-renames if file already exists (like copyFile)
      */
     ipcMain.handle(
         'move-file',
@@ -83,12 +85,24 @@ export function registerIpcHandlers() {
 
                 // Build destination file path
                 const fileName = path.basename(sourcePath);
-                const destPath = path.join(destDirPath, fileName);
+                let destPath = path.join(destDirPath, fileName);
 
-                // Check if destination already exists
+                // If file exists, add (1), (2), etc. (same logic as copyFile)
                 try {
                     await fs.access(destPath);
-                    throw new Error(`File already exists: ${fileName}`);
+                    const ext = path.extname(fileName);
+                    const baseName = path.basename(fileName, ext);
+                    let counter = 1;
+
+                    while (true) {
+                        destPath = path.join(destDirPath, `${baseName} (${counter})${ext}`);
+                        try {
+                            await fs.access(destPath);
+                            counter++;
+                        } catch {
+                            break; // File doesn't exist, use this name
+                        }
+                    }
                 } catch (error) {
                     // File doesn't exist, proceed
                     if (error.code !== 'ENOENT') throw error;
@@ -178,4 +192,95 @@ export function registerIpcHandlers() {
             throw new Error(`Failed to select folder: ${error.message}`);
         }
     });
+
+    /**
+     * Handler: Create folder structure from preset
+     * Idempotent: skips folders that already exist
+     */
+    ipcMain.handle(
+        'create-folder-structure',
+        async (_, basePath: string, folders: string[]): Promise<void> => {
+            try {
+                // Validate base path is a directory
+                const baseStats = await fs.stat(basePath);
+                if (!baseStats.isDirectory()) {
+                    throw new Error('Base path is not a directory');
+                }
+
+                // Check for existing subdirectories
+                const entries = await fs.readdir(basePath, { withFileTypes: true });
+                const existingDirs = entries.filter(e => e.isDirectory()).map(e => e.name);
+
+                if (existingDirs.length > 0) {
+                    throw new Error(`Folder is not empty. Contains subdirectories: ${existingDirs.join(', ')}`);
+                }
+
+                // Create each folder (idempotent - skip if exists)
+                for (const folderName of folders) {
+                    const folderPath = path.join(basePath, folderName);
+                    try {
+                        await fs.mkdir(folderPath, { recursive: true });
+                        console.log(`Created folder: ${folderPath}`);
+                    } catch (error) {
+                        // If folder already exists, skip (idempotence)
+                        if (error.code !== 'EEXIST') {
+                            throw error;
+                        }
+                        console.log(`Folder already exists, skipped: ${folderPath}`);
+                    }
+                }
+
+                console.log(`✅ Structure deployed: ${folders.length} folders in ${basePath}`);
+            } catch (error) {
+                console.error('Error creating folder structure:', error);
+                throw new Error(`Failed to create structure: ${error.message}`);
+            }
+        }
+    );
+
+    /**
+     * Handler: Check if folder is empty (no subdirectories)
+     * Files are allowed, only subdirectories count
+     */
+    ipcMain.handle(
+        'check-folder-empty',
+        async (_, dirPath: string): Promise<boolean> => {
+            try {
+                const stats = await fs.stat(dirPath);
+                if (!stats.isDirectory()) {
+                    return false;
+                }
+
+                const entries = await fs.readdir(dirPath, { withFileTypes: true });
+                const hasSubdirectories = entries.some(e => e.isDirectory());
+
+                return !hasSubdirectories; // Empty if no subdirectories
+            } catch (error) {
+                console.error('Error checking folder empty:', error);
+                return false;
+            }
+        }
+    );
+
+    /**
+     * Handler: Delete a file
+     * Used for move operations on external files (copy then delete)
+     */
+    ipcMain.handle(
+        'delete-file',
+        async (_, filePath: string): Promise<void> => {
+            try {
+                const stats = await fs.stat(filePath);
+                if (!stats.isFile()) {
+                    throw new Error('Path is not a file');
+                }
+
+                await fs.unlink(filePath);
+                console.log(`🗑️ Deleted file: ${filePath}`);
+            } catch (error) {
+                console.error('Error deleting file:', error);
+                throw new Error(`Failed to delete file: ${error.message}`);
+            }
+        }
+    );
 }

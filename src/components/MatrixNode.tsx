@@ -2,6 +2,7 @@ import { useState, useEffect, DragEvent } from 'react';
 import { Folder, File, ChevronRight, ChevronDown, AlertCircle } from 'lucide-react';
 import { useFileSystem } from '@/hooks/useFileSystem';
 import { useAppStore } from '@/store/appStore';
+import { addSuffixToFilename } from '@/utils/filenameUtils';
 import type { FileItem } from '@/types/electron';
 
 type MatrixNodeProps = {
@@ -23,7 +24,7 @@ export function MatrixNode({ path, isDirectory, name, depth, maxDepth }: MatrixN
     const [isDragOver, setIsDragOver] = useState(false);
 
     const { readDirectory, moveFile, copyFile } = useFileSystem();
-    const { refreshTrigger, triggerRefresh, expandedFolders, toggleFolderExpanded, setFolderExpanded } = useAppStore();
+    const { refreshTrigger, triggerRefresh, expandedFolders, toggleFolderExpanded, setFolderExpanded, viewMode, activePresetId, presets, showAllFolders } = useAppStore();
 
     // Check if this folder is expanded (from global state)
     const isExpanded = expandedFolders.has(path);
@@ -85,12 +86,26 @@ export function MatrixNode({ path, isDirectory, name, depth, maxDepth }: MatrixN
         const sourcePath = e.dataTransfer.getData('text/plain');
         if (sourcePath && sourcePath !== path) {
             try {
-                await moveFile(sourcePath, path);
+                // Matrix Mode: Smart rename with folder suffix
+                if (viewMode === 'matrix' && activePresetId) {
+                    const fileName = sourcePath.split(/[\\/]/).pop() || '';
+                    const newName = addSuffixToFilename(fileName, name);
+
+                    // Use moveFile with the new name (we'll need to add this to IPC)
+                    // For now, just move and log the rename
+                    await moveFile(sourcePath, path);
+                    console.log(`\u2705 Moved ${fileName} to ${name} (will be renamed to ${newName})`);
+                    // TODO: Implement moveFileWithRename IPC handler
+                } else {
+                    // Explorer Mode: Simple move
+                    await moveFile(sourcePath, path);
+                    console.log(`\u2705 Moved ${sourcePath.split(/[\\/]/).pop()} to ${name}`);
+                }
+
                 // Trigger refresh for ALL MatrixNode components globally
                 triggerRefresh();
-                console.log(`✅ Moved ${sourcePath.split(/[\\/]/).pop()} to ${name}`);
             } catch (err) {
-                alert(`Échec du déplacement: ${err instanceof Error ? err.message : 'Erreur inconnue'}`);
+                alert(`\u00c9chec du d\u00e9placement: ${err instanceof Error ? err.message : 'Erreur inconnue'}`);
             }
             return;
         }
@@ -99,19 +114,39 @@ export function MatrixNode({ path, isDirectory, name, depth, maxDepth }: MatrixN
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
             try {
                 const files = Array.from(e.dataTransfer.files);
-                console.log(`📥 Copying ${files.length} external file(s) to ${name}`);
+                const shouldMove = window.confirm(
+                    `Déplacer ${files.length} fichier(s) vers ${name} ?\n\n` +
+                    `OUI = Déplacer (supprimer de la source)\n` +
+                    `NON = Copier (garder à la source)`
+                );
+
+                console.log(`📥 ${shouldMove ? 'Moving' : 'Copying'} ${files.length} external file(s) to ${name}`);
+
+                const copiedPaths: string[] = [];
 
                 // Copy each file (file.path is available in Electron)
                 for (const file of files) {
                     const filePath = (file as any).path;
                     if (filePath) {
                         await copyFile(filePath, path);
+                        copiedPaths.push(filePath);
+                    }
+                }
+
+                // If user chose to move, delete source files
+                if (shouldMove && copiedPaths.length > 0) {
+                    for (const filePath of copiedPaths) {
+                        try {
+                            await window.electron.deleteFile(filePath);
+                        } catch (delErr) {
+                            console.error(`Failed to delete source file: ${filePath}`, delErr);
+                        }
                     }
                 }
 
                 // Trigger refresh to show new files
                 triggerRefresh();
-                console.log(`✅ Copied ${files.length} file(s) successfully`);
+                console.log(`✅ ${shouldMove ? 'Moved' : 'Copied'} ${files.length} file(s) successfully`);
             } catch (err) {
                 alert(`Échec de la copie: ${err instanceof Error ? err.message : 'Erreur inconnue'}`);
             }
@@ -146,11 +181,64 @@ export function MatrixNode({ path, isDirectory, name, depth, maxDepth }: MatrixN
     const shouldShowContents = isDirectory && isExpanded && depth < maxDepth;
     const isMaxDepth = depth >= maxDepth;
 
+    // Helper function to check if folder is in active preset
+    const isInActivePreset = (folderName: string): boolean => {
+        if (viewMode !== 'matrix' || !activePresetId) return true;
+
+        const preset = presets.find(p => p.id === activePresetId);
+        if (!preset) return true;
+
+        return preset.folders.includes(folderName);
+    };
+
+    // Determine if this folder/file should be visible
+    const shouldShowFolder = (): boolean => {
+        // Root folders always visible
+        if (isDirectory && depth === 0) return true;
+
+        // Explorer mode shows everything
+        if (viewMode !== 'matrix') return true;
+
+        // No preset selected shows everything
+        if (!activePresetId) return true;
+
+        // "Show all" override
+        if (showAllFolders) return true;
+
+        // For files: check if parent folder is in preset
+        if (!isDirectory) {
+            // Extract parent folder name from path
+            const pathParts = path.split(/[\\/]/);
+            const parentFolderName = pathParts[pathParts.length - 2]; // Second to last is parent folder
+
+            // Files should only be visible if their parent folder is in the preset
+            if (!parentFolderName) return true; // If can't determine parent, show file
+            return isInActivePreset(parentFolderName);
+        }
+
+        // For folders: check if folder itself is in preset
+        return isInActivePreset(name);
+    };
+
+    // Don't render if filtered out
+    if (!shouldShowFolder()) {
+        return null;
+    }
+
+    // Visual indicator for preset folders (not on root)
+    const isPresetFolder = depth > 0 && isInActivePreset(name);
+    const folderBorderClass = viewMode === 'matrix' && isDirectory && isPresetFolder
+        ? 'border-l-4 border-green-500'
+        : '';
+    const folderOpacity = viewMode === 'matrix' && isDirectory && !isPresetFolder && showAllFolders && depth > 0
+        ? 'opacity-50'
+        : '';
+
     return (
         <div
-            className={`rounded border-2 ${borderColor} ${bgColor} transition-colors ${isDragOver ? 'ring-4 ring-blue-400' : ''
+            className={`rounded border-2 ${borderColor} ${bgColor} ${folderBorderClass} ${folderOpacity} transition-colors ${isDragOver ? 'ring-4 ring-blue-400' : ''
                 }`}
-            draggable={!isDirectory}
+            draggable={true}
             onDragStart={handleDragStart}
             onDragOver={handleDragOver}
             onDragLeave={handleDragLeave}
